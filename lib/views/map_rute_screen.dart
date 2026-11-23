@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
@@ -25,43 +24,92 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
   List<PedagangModel> _filteredPedagang = [];
   PedagangModel? _selectedPedagang;
 
-  // Status Pilihan Layer Peta (true = Satelit, false = Peta Jalan/Standard)
-  bool _isSatelliteLayer = true;
+  // Indeks Pilihan Layer (0 = Satelit, 1 = Standar, 2 = Dark Mode)
+  int _currentLayerIndex = 0;
 
-  // Lokasi & Navigasi Real-time
-  LatLng? _currentLiveLocation;
-  double _currentHeading = 0.0;
-  double _remainingDistance = 0.0;
-  StreamSubscription<Position>? _positionStreamSubscription;
+  // Status Izin Utama & Lokasi Pengguna
+  bool _isLocationGranted = false;
+  LatLng? _currentUserLocation;
 
-  bool _isLoadingData = true;
-  bool _isNavigating = false;
-  bool _showSearchResults = true;
+  bool _isLoadingData = false;
+  bool _showSearchResults = false;
 
   @override
   void initState() {
     super.initState();
-    _selectedPedagang = widget.pedagang;
-    _searchController.text = widget.pedagang.nama;
-
-    if (widget.userPosition != null) {
-      _currentLiveLocation = LatLng(
-        widget.userPosition!.latitude,
-        widget.userPosition!.longitude,
-      );
-    }
-
-    _loadData();
+    // Langsung tanyakan izin akses lokasi saat masuk ke halaman
+    _checkAndRequestPermission();
   }
 
   @override
   void dispose() {
-    _positionStreamSubscription?.cancel();
     _searchController.dispose();
     super.dispose();
   }
 
-  // Fungsi Pencocokan Gambar Aset Berdasarkan Nama Pedagang
+  // 1. LOGIKA KONFIRMASI IZIN UTAMA
+  Future<void> _checkAndRequestPermission() async {
+    bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) {
+      _lockAllLocationFeatures();
+      return;
+    }
+
+    LocationPermission permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+
+    // JIKA TIDAK DIIZINKAN (Denied / DeniedForever) -> Kosongkan & blokir semua deteksi lokasi
+    if (permission == LocationPermission.denied ||
+        permission == LocationPermission.deniedForever) {
+      _lockAllLocationFeatures();
+      return;
+    }
+
+    // JIKA DIIZINKAN -> Aktifkan semua fitur lokasi & pencarian
+    if (permission == LocationPermission.whileInUse ||
+        permission == LocationPermission.always) {
+      if (mounted) {
+        setState(() {
+          _isLocationGranted = true;
+          _selectedPedagang = widget.pedagang;
+          _searchController.text = widget.pedagang.nama;
+          _showSearchResults = true;
+        });
+      }
+
+      // Deteksi lokasi pengguna
+      try {
+        Position pos = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.high,
+        );
+        if (mounted && _isLocationGranted) {
+          setState(() {
+            _currentUserLocation = LatLng(pos.latitude, pos.longitude);
+          });
+        }
+      } catch (_) {}
+
+      // Muat seluruh data lokasi pedagang
+      await _loadData();
+    }
+  }
+
+  // Mengunci total semua data dan deteksi lokasi jika pengguna menolak izin
+  void _lockAllLocationFeatures() {
+    if (!mounted) return;
+    setState(() {
+      _isLocationGranted = false;
+      _currentUserLocation = null;
+      _selectedPedagang = null;
+      _allPedagang = [];
+      _filteredPedagang = [];
+      _showSearchResults = false;
+      _isLoadingData = false;
+    });
+  }
+
   String? _getImageAssetPath(String namePedagang) {
     final name = namePedagang.toLowerCase();
 
@@ -93,10 +141,13 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
   }
 
   Future<void> _loadData() async {
+    // Jangan muat data lokasi jika izin ditolak
+    if (!_isLocationGranted) return;
+
     setState(() => _isLoadingData = true);
     List<PedagangModel> list = await _service.searchPedagang('');
 
-    if (mounted) {
+    if (mounted && _isLocationGranted) {
       setState(() {
         _allPedagang = list;
         _filteredPedagang = list;
@@ -105,98 +156,17 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
     }
   }
 
-  void _startLiveNavigation() async {
-    LocationPermission permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-      if (permission == LocationPermission.denied) return;
-    }
-
-    setState(() {
-      _isNavigating = true;
-    });
-
-    const LocationSettings locationSettings = LocationSettings(
-      accuracy: LocationAccuracy.bestForNavigation,
-      distanceFilter: 2,
-    );
-
-    _positionStreamSubscription?.cancel();
-    _positionStreamSubscription =
-        Geolocator.getPositionStream(locationSettings: locationSettings).listen(
-          (Position position) {
-            final newLatLng = LatLng(position.latitude, position.longitude);
-
-            double distance = Geolocator.distanceBetween(
-              position.latitude,
-              position.longitude,
-              _selectedPedagang!.latitude,
-              _selectedPedagang!.longitude,
-            );
-
-            if (mounted) {
-              setState(() {
-                _currentLiveLocation = newLatLng;
-                _currentHeading = position.heading;
-                _remainingDistance = distance;
-              });
-
-              _mapController.move(newLatLng, 17.5);
-
-              if (distance <= 10.0) {
-                _onArrivedAtDestination();
-              }
-            }
-          },
-        );
-
-    if (_currentLiveLocation != null) {
-      _mapController.move(_currentLiveLocation!, 17.5);
-    }
-  }
-
-  void _onArrivedAtDestination() {
-    _stopLiveNavigation();
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Row(
-          children: [
-            Icon(Icons.check_circle_rounded, color: Colors.green, size: 28),
-            SizedBox(width: 10),
-            Text('Sampai di Tujuan!'),
-          ],
-        ),
-        content: Text(
-          'Anda telah berada di lokasi ${_selectedPedagang?.nama ?? "pedagang"}.',
-          style: const TextStyle(fontSize: 14),
-        ),
-        actions: [
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.teal.shade700,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
-            ),
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Selesai', style: TextStyle(color: Colors.white)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _stopLiveNavigation() {
-    _positionStreamSubscription?.cancel();
-    setState(() {
-      _isNavigating = false;
-    });
-  }
-
   void _onSearchChanged(String query) {
+    // JIKA TIDAK DIIZINKAN: Pencarian lokasi tidak akan mendeteksi/menampilkan apa-apa
+    if (!_isLocationGranted) {
+      setState(() {
+        _filteredPedagang = [];
+        _showSearchResults = true;
+      });
+      return;
+    }
+
+    // JIKA DIIZINKAN: Filter lokasi seperti biasa
     setState(() {
       _showSearchResults = true;
       if (query.isEmpty) {
@@ -210,6 +180,8 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
   }
 
   void _selectPedagang(PedagangModel pedagang) {
+    if (!_isLocationGranted) return;
+
     setState(() {
       _selectedPedagang = pedagang;
       _searchController.text = pedagang.nama;
@@ -217,13 +189,6 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
     });
 
     _mapController.move(LatLng(pedagang.latitude, pedagang.longitude), 17.5);
-  }
-
-  String _formatDistance(double meters) {
-    if (meters >= 1000) {
-      return '${(meters / 1000).toStringAsFixed(1)} km';
-    }
-    return '${meters.round()} m';
   }
 
   Widget _buildFallbackIcon() {
@@ -242,18 +207,27 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
     );
   }
 
+  String _getTileUrl() {
+    if (_currentLayerIndex == 0) {
+      return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+    } else if (_currentLayerIndex == 1) {
+      return 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+    } else {
+      return 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final centerLatLng =
-        _currentLiveLocation ??
-        (_selectedPedagang != null
-            ? LatLng(_selectedPedagang!.latitude, _selectedPedagang!.longitude)
-            : const LatLng(0.7887, 127.3873));
+    // Jika diizinkan fokus ke pedagang/user, jika ditolak tampilkan koordinat netral (Ternate umum)
+    final centerLatLng = (_isLocationGranted && _selectedPedagang != null)
+        ? LatLng(_selectedPedagang!.latitude, _selectedPedagang!.longitude)
+        : const LatLng(0.7887, 127.3873);
 
     return Scaffold(
       body: Stack(
         children: [
-          // 1. BASE MAP DENGAN KONDISI SWITCH LAYER
+          // 1. BASE MAP
           FlutterMap(
             mapController: _mapController,
             options: MapOptions(
@@ -264,177 +238,173 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
             ),
             children: [
               TileLayer(
-                urlTemplate: _isSatelliteLayer
-                    ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-                    : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                urlTemplate: _getTileUrl(),
                 userAgentPackageName: 'com.example.rosma_info2',
                 maxZoom: 19.0,
-                maxNativeZoom: _isSatelliteLayer ? 17 : 19,
+                maxNativeZoom: _currentLayerIndex == 0 ? 17 : 19,
               ),
-              MarkerLayer(
-                markers: [
-                  ..._filteredPedagang.map((pedagang) {
-                    final isSelected = pedagang.id == _selectedPedagang?.id;
-                    final String? imagePath = _getImageAssetPath(pedagang.nama);
+              // MARKER LAYER: Hanya muncul jika izin lokasi DIIZINKAN
+              if (_isLocationGranted)
+                MarkerLayer(
+                  markers: [
+                    ..._filteredPedagang.map((pedagang) {
+                      final isSelected = pedagang.id == _selectedPedagang?.id;
+                      final String? imagePath = _getImageAssetPath(
+                        pedagang.nama,
+                      );
 
-                    return Marker(
-                      point: LatLng(pedagang.latitude, pedagang.longitude),
-                      width: 60,
-                      height: 100,
-                      alignment: Alignment.topCenter,
-                      child: GestureDetector(
-                        onTap: () => _selectPedagang(pedagang),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: isSelected ? 46 : 36,
-                              height: isSelected ? 46 : 36,
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: isSelected
-                                      ? Colors.redAccent
-                                      : Colors.teal.shade700,
-                                  width: 2.5,
-                                ),
-                                boxShadow: const [
-                                  BoxShadow(
-                                    color: Colors.black26,
-                                    blurRadius: 4,
-                                    offset: Offset(0, 2),
+                      return Marker(
+                        point: LatLng(pedagang.latitude, pedagang.longitude),
+                        width: 60,
+                        height: 100,
+                        alignment: Alignment.topCenter,
+                        child: GestureDetector(
+                          onTap: () => _selectPedagang(pedagang),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: isSelected ? 46 : 36,
+                                height: isSelected ? 46 : 36,
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: isSelected
+                                        ? Colors.redAccent
+                                        : Colors.teal.shade700,
+                                    width: 2.5,
                                   ),
-                                ],
+                                  boxShadow: const [
+                                    BoxShadow(
+                                      color: Colors.black26,
+                                      blurRadius: 4,
+                                      offset: Offset(0, 2),
+                                    ),
+                                  ],
+                                ),
+                                child: ClipOval(
+                                  child: imagePath != null
+                                      ? Image.asset(
+                                          imagePath,
+                                          fit: BoxFit.cover,
+                                          errorBuilder:
+                                              (context, error, stackTrace) {
+                                                return const Icon(
+                                                  Icons.store,
+                                                  size: 18,
+                                                );
+                                              },
+                                        )
+                                      : const Icon(Icons.store, size: 18),
+                                ),
                               ),
-                              child: ClipOval(
-                                child: imagePath != null
-                                    ? Image.asset(
-                                        imagePath,
-                                        fit: BoxFit.cover,
-                                        errorBuilder:
-                                            (context, error, stackTrace) {
-                                              return const Icon(
-                                                Icons.store,
-                                                size: 18,
-                                              );
-                                            },
-                                      )
-                                    : const Icon(Icons.store, size: 18),
+                              const SizedBox(height: 2),
+                              Icon(
+                                Icons.location_on,
+                                color: isSelected
+                                    ? Colors.redAccent
+                                    : Colors.red.shade400,
+                                size: isSelected ? 36 : 30,
                               ),
-                            ),
-                            const SizedBox(height: 2),
-                            Icon(
-                              Icons.location_on,
-                              color: isSelected
-                                  ? Colors.redAccent
-                                  : Colors.red.shade400,
-                              size: isSelected ? 36 : 30,
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
-                    );
-                  }),
-                  if (_currentLiveLocation != null)
-                    Marker(
-                      point: _currentLiveLocation!,
-                      width: 50,
-                      height: 50,
-                      child: Transform.rotate(
-                        angle: (_currentHeading * (3.141592653589793 / 180)),
+                      );
+                    }),
+                    // Titik posisi pengguna saat ini
+                    if (_currentUserLocation != null)
+                      Marker(
+                        point: _currentUserLocation!,
+                        width: 40,
+                        height: 40,
                         child: Container(
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            color: Colors.blue.withOpacity(0.2),
+                            color: Colors.blue.withOpacity(0.25),
                           ),
                           child: Center(
                             child: Container(
-                              width: 26,
-                              height: 26,
+                              width: 18,
+                              height: 18,
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
                                 color: Colors.blueAccent.shade700,
                                 border: Border.all(
                                   color: Colors.white,
-                                  width: 3,
+                                  width: 2.5,
                                 ),
-                              ),
-                              child: const Icon(
-                                Icons.navigation,
-                                color: Colors.white,
-                                size: 14,
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                ],
-              ),
+                  ],
+                ),
             ],
           ),
 
           // 2. FLOATING SEARCH BAR
-          if (!_isNavigating)
-            Positioned(
-              top: MediaQuery.of(context).padding.top + 12,
-              left: 16,
-              right: 16,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(30),
-                  border: Border.all(
-                    color: const Color(0xFF3B82F6),
-                    width: 1.5,
+          Positioned(
+            top: MediaQuery.of(context).padding.top + 12,
+            left: 16,
+            right: 16,
+            child: Container(
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(30),
+                border: Border.all(color: const Color(0xFF3B82F6), width: 1.5),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Colors.black12,
+                    blurRadius: 10,
+                    offset: Offset(0, 4),
                   ),
-                  boxShadow: const [
-                    BoxShadow(
-                      color: Colors.black12,
-                      blurRadius: 10,
-                      offset: Offset(0, 4),
+                ],
+              ),
+              child: Row(
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back, color: Colors.black87),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                  const Icon(Icons.search, color: Colors.grey),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _searchController,
+                      onChanged: _onSearchChanged,
+                      onTap: () {
+                        setState(() {
+                          _showSearchResults = true;
+                        });
+                      },
+                      decoration: const InputDecoration(
+                        hintText: 'Cari Toko / Pasar...',
+                        border: InputBorder.none,
+                        isDense: true,
+                      ),
                     ),
-                  ],
-                ),
-                child: Row(
-                  children: [
+                  ),
+                  if (_searchController.text.isNotEmpty)
                     IconButton(
-                      icon: const Icon(Icons.arrow_back, color: Colors.black87),
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                    const Icon(Icons.search, color: Colors.grey),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: _searchController,
-                        onChanged: _onSearchChanged,
-                        decoration: const InputDecoration(
-                          hintText: 'Cari Toko / Pasar...',
-                          border: InputBorder.none,
-                          isDense: true,
-                        ),
+                      icon: const Icon(
+                        Icons.cancel,
+                        color: Colors.grey,
+                        size: 20,
                       ),
+                      onPressed: () {
+                        _searchController.clear();
+                        _onSearchChanged('');
+                      },
                     ),
-                    if (_searchController.text.isNotEmpty)
-                      IconButton(
-                        icon: const Icon(
-                          Icons.cancel,
-                          color: Colors.grey,
-                          size: 20,
-                        ),
-                        onPressed: () {
-                          _searchController.clear();
-                          _onSearchChanged('');
-                        },
-                      ),
-                  ],
-                ),
+                ],
               ),
             ),
+          ),
 
           // 3. FLOATING HASIL PENCARIAN CARD
-          if (!_isNavigating && _showSearchResults)
+          if (_showSearchResults)
             Positioned(
               top: MediaQuery.of(context).padding.top + 76,
               left: 16,
@@ -460,7 +430,9 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Hasil pencarian (${_filteredPedagang.length})',
+                      _isLocationGranted
+                          ? 'Hasil pencarian (${_filteredPedagang.length})'
+                          : 'Hasil pencarian (0)',
                       style: TextStyle(
                         fontSize: 13,
                         color: Colors.grey.shade600,
@@ -469,7 +441,15 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
                     ),
                     const SizedBox(height: 12),
                     Flexible(
-                      child: _isLoadingData
+                      child: !_isLocationGranted
+                          ? const Padding(
+                              padding: EdgeInsets.all(16.0),
+                              child: Text(
+                                'Izin lokasi tidak aktif. Lokasi tidak terdeteksi.',
+                                style: TextStyle(color: Colors.grey),
+                              ),
+                            )
+                          : _isLoadingData
                           ? const Center(
                               child: Padding(
                                 padding: EdgeInsets.all(20.0),
@@ -581,8 +561,8 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
               ),
             ),
 
-          // 4. TOMBOL FLOATING UNTUK MENGGANTI LAYER PETA (DIGESER KE KANAN ATAS)
-          if (!_isNavigating && !_showSearchResults)
+          // 4. TOMBOL FLOATING BERGANTI LAYER DI KANAN ATAS
+          if (!_showSearchResults)
             Positioned(
               top: MediaQuery.of(context).padding.top + 76,
               right: 16,
@@ -592,69 +572,17 @@ class _MapRuteScreenState extends State<MapRuteScreen> {
                 elevation: 4,
                 onPressed: () {
                   setState(() {
-                    _isSatelliteLayer = !_isSatelliteLayer;
+                    _currentLayerIndex = (_currentLayerIndex + 1) % 3;
                   });
                 },
                 child: Icon(
-                  _isSatelliteLayer ? Icons.map_outlined : Icons.satellite_alt,
+                  _currentLayerIndex == 0
+                      ? Icons.satellite_alt
+                      : (_currentLayerIndex == 1
+                            ? Icons.map_outlined
+                            : Icons.dark_mode),
                   color: Colors.teal.shade800,
                   size: 22,
-                ),
-              ),
-            ),
-
-          // 5. FLOATING CARD NAVIGASI AKTIF
-          if (_isNavigating)
-            Positioned(
-              top: MediaQuery.of(context).padding.top + 16,
-              left: 16,
-              right: 16,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.teal.shade800,
-                  borderRadius: BorderRadius.circular(16),
-                  boxShadow: const [
-                    BoxShadow(color: Colors.black26, blurRadius: 10),
-                  ],
-                ),
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.navigation_rounded,
-                      color: Colors.white,
-                      size: 30,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Menuju ${_selectedPedagang?.nama ?? "Tujuan"}',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 15,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            'Sisa Jarak: ${_formatDistance(_remainingDistance)}',
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 13,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
                 ),
               ),
             ),
